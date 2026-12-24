@@ -122,8 +122,45 @@ func TestReferenceValidation(t *testing.T) {
 		{domainRegex, `^cdn\d\.example\.cn$`},
 		{domainPlain, "needle"},
 	}
-	if err := compareRuleSets(got, ref); err != nil {
-		t.Fatal(err)
+	if covered, err := compareRuleSets(got, ref); err != nil || covered != 0 {
+		t.Fatalf("covered=%d, err=%v", covered, err)
+	}
+}
+
+func TestReferenceValidationRedundantFullRules(t *testing.T) {
+	root := domainRule{domainRoot, "example.com"}
+	full := domainRule{domainFull, "api.example.com"}
+	sameHost := domainRule{domainFull, "example.com"}
+	nested := domainRule{domainFull, "x.api.example.com"}
+	cases := []struct {
+		name               string
+		geosite, reference []domainRule
+		covered            int
+		wantError          bool
+	}{
+		{"covered full rules", []domainRule{root}, []domainRule{root, full, sameHost, nested}, 3, false},
+		{"matched full rules remain valid", []domainRule{root, full}, []domainRule{root, full}, 0, false},
+		{"suffix without dot boundary", []domainRule{root}, []domainRule{root, {domainFull, "notexample.com"}}, 0, true},
+		{"different domain", []domainRule{root}, []domainRule{root, {domainFull, "example.com.evil"}}, 0, true},
+		{"uncovered full rule", []domainRule{root}, []domainRule{root, {domainFull, "other.com"}}, 0, true},
+		{"reference-only covering root", []domainRule{}, []domainRule{root, full}, 0, true},
+		{"geosite-only rule", []domainRule{root, full}, []domainRule{root}, 0, true},
+		{"geosite-only root", []domainRule{root}, []domainRule{full}, 0, true},
+		{"missing subdomain root", []domainRule{root}, []domainRule{root, {domainRoot, "api.example.com"}}, 0, true},
+		{"missing regex", []domainRule{root}, []domainRule{root, {domainRegex, `^api\.example\.com$`}}, 0, true},
+		{"missing keyword", []domainRule{root}, []domainRule{root, {domainPlain, "example.com"}}, 0, true},
+		{"shared full multiplicity", []domainRule{root, full}, []domainRule{root, full, full}, 0, true},
+		{"omitted duplicate full", []domainRule{root}, []domainRule{root, full, full}, 0, true},
+		{"duplicate root", []domainRule{root}, []domainRule{root, root}, 0, true},
+		{"covered full plus real mismatch", []domainRule{root}, []domainRule{root, full, {domainFull, "other.com"}}, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			covered, err := compareRuleSets(tc.geosite, tc.reference)
+			if (err != nil) != tc.wantError || covered != tc.covered {
+				t.Fatalf("covered=%d, err=%v; want covered=%d, error=%v", covered, err, tc.covered, tc.wantError)
+			}
+		})
 	}
 }
 

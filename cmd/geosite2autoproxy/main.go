@@ -33,7 +33,7 @@ func main() {
 	list := flag.String("list", "cn", "geosite list name")
 	output := flag.String("output", "cn.txt", "plain AutoProxy output")
 	base64Output := flag.String("base64-output", "cn.base64.txt", "base64 AutoProxy output")
-	reference := flag.String("reference", "", "optional upstream plaintext list for exact validation")
+	reference := flag.String("reference", "", "optional upstream plaintext list for semantic validation")
 	flag.Parse()
 
 	data, err := os.ReadFile(*input)
@@ -45,7 +45,11 @@ func main() {
 	if *reference != "" {
 		refRules, err := parseReferenceList(*reference)
 		fatalIf(err)
-		fatalIf(compareRuleSets(rules, refRules))
+		covered, err := compareRuleSets(rules, refRules)
+		fatalIf(err)
+		if covered > 0 {
+			fmt.Printf("reference validation: %d redundant full rules covered by geosite root rules\n", covered)
+		}
 	}
 
 	plain, err := buildAutoProxy(rules, strings.ToLower(*list))
@@ -332,42 +336,62 @@ func looksLikeDomain(s string) bool {
 	return strings.Contains(s, ".") || !strings.Contains(s, ":")
 }
 
-func compareRuleSets(a, b []domainRule) error {
-	ma := make(map[string]int, len(a))
-	mb := make(map[string]int, len(b))
+// compareRuleSets normally requires identical typed rule multisets. The official
+// domain-list-community compiler may omit a full rule when a root rule already
+// matches that exact hostname. The plaintext reference can retain such rules.
+// Allow only that specific, provably redundant reference-only difference.
+func compareRuleSets(a, b []domainRule) (int, error) {
+	ma := make(map[domainRule]int, len(a))
+	mb := make(map[domainRule]int, len(b))
 	for _, r := range a {
-		ma[ruleKey(r)]++
+		ma[r]++
 	}
 	for _, r := range b {
-		mb[ruleKey(r)]++
-	}
-	if len(ma) == len(mb) {
-		equal := true
-		for k, va := range ma {
-			if mb[k] != va {
-				equal = false
-				break
-			}
-		}
-		if equal {
-			return nil
-		}
+		mb[r]++
 	}
 	var onlyA, onlyB []string
-	for k, va := range ma {
-		if vb := mb[k]; vb != va {
-			onlyA = append(onlyA, k+" x"+strconv.Itoa(va-vb))
+	covered := 0
+	for r, va := range ma {
+		if vb := mb[r]; va > vb {
+			onlyA = append(onlyA, ruleKey(r)+" x"+strconv.Itoa(va-vb))
 		}
 	}
-	for k, vb := range mb {
-		if va := ma[k]; va != vb {
-			onlyB = append(onlyB, k+" x"+strconv.Itoa(vb-va))
+	for r, vb := range mb {
+		va := ma[r]
+		if vb <= va {
+			continue
 		}
+		// Preserve multiplicity checks for shared rules and duplicate reference
+		// entries; only a single omitted full rule is the known compiler change.
+		if va == 0 && vb == 1 && r.Type == domainFull && coveredByRoot(r.Value, ma) {
+			covered++
+			continue
+		}
+		onlyB = append(onlyB, ruleKey(r)+" x"+strconv.Itoa(vb-va))
+	}
+	if len(onlyA) == 0 && len(onlyB) == 0 {
+		return covered, nil
 	}
 	sort.Strings(onlyA)
 	sort.Strings(onlyB)
-	return fmt.Errorf("geosite/reference mismatch: geosite=%d rules (%d unique), reference=%d rules (%d unique); geosite-only=%s; reference-only=%s",
-		len(a), len(ma), len(b), len(mb), preview(onlyA), preview(onlyB))
+	return 0, fmt.Errorf("geosite/reference mismatch: geosite=%d rules (%d unique), reference=%d rules (%d unique); redundant reference full rules=%d; geosite-only=%s; reference-only=%s",
+		len(a), len(ma), len(b), len(mb), covered, preview(onlyA), preview(onlyB))
+}
+
+// A root rule matches its own hostname and subdomains, not arbitrary string
+// suffixes. Keep comparison case-sensitive, as in the original validation.
+func coveredByRoot(host string, rules map[domainRule]int) bool {
+	for host != "" {
+		if rules[domainRule{Type: domainRoot, Value: host}] > 0 {
+			return true
+		}
+		_, suffix, found := strings.Cut(host, ".")
+		if !found {
+			return false
+		}
+		host = suffix
+	}
+	return false
 }
 
 func preview(v []string) string {
